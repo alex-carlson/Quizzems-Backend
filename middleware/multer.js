@@ -28,13 +28,40 @@ const s3Client = new S3Client({
 });
 const s3Bucket = process.env.AWS_S3_BUCKET || "uploads";
 
+const MAX_IMAGE_DIMENSION = 1000;
+
+// Animated GIFs and SVGs are skipped: sharp would flatten GIFs to one frame.
+async function resizeImageForUpload(buffer, contentType) {
+    if (!contentType?.startsWith("image/") || ["image/gif", "image/svg+xml"].includes(contentType)) {
+        return buffer;
+    }
+    try {
+        const image = sharp(buffer);
+        const { width, height } = await image.metadata();
+        if (!width || !height || (width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION)) return buffer;
+        return await image
+            .resize({
+                width: MAX_IMAGE_DIMENSION,
+                height: MAX_IMAGE_DIMENSION,
+                fit: "inside",
+                withoutEnlargement: true,
+            })
+            .toBuffer();
+    } catch (error) {
+        console.warn("Image resize skipped, uploading original:", error.message);
+        return buffer;
+    }
+}
+
 async function uploadToR2(buffer, fileName, contentType) {
     try {
+        const body = await resizeImageForUpload(buffer, contentType);
+
         // Cloudflare R2 optimized upload
         const command = new PutObjectCommand({
             Bucket: s3Bucket,
             Key: fileName,
-            Body: buffer,
+            Body: body,
             ContentType: contentType,
             // R2 doesn't support ACLs - public access is configured at bucket level
             CacheControl: "public, max-age=31536000, immutable", // 1 year cache for images
