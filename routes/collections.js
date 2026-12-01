@@ -100,7 +100,7 @@ router.get('/byTag/:tag', getCollectionsByTag);
 // GET one random collection that shuffles every 24 hours
 router.get('/random-daily', getDailyCollection);
 
-// GET four random collections that shuffle daily
+// GET four random collections that refresh every 24 hours
 router.get('/daily-quizzes', getDailyQuizzes);
 
 router.get('/weeklyCategory', getWeeklyCategory);

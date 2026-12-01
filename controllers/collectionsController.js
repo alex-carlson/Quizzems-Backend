@@ -5,6 +5,7 @@ import {
     addThumbnailsToCollections,
     getCollectionThumbnailFast
 } from '../utils/collectionHelpers.js';
+import { getDailyQuizSeed } from '../utils/dailyQuizSeed.js';
 
 const COLLECTION_SELECT =
 `
@@ -276,11 +277,7 @@ export const getDailyCollection = async (req, res) => {
 
 export const getDailyQuizzes = async (req, res) => {
     try {
-        // Use the current day as a seed
-        const estDate = new Date(
-            new Date().toLocaleString("en-US", { timeZone: "America/New_York" })
-        );
-        const seed = estDate.getUTCFullYear() + '-' + (estDate.getUTCMonth() + 1) + '-' + estDate.getUTCDate();
+        const seed = getDailyQuizSeed();
 
         // Get all public collection IDs and created_at
         const { data: idData, error: idError } = await supabase
