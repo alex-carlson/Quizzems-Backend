@@ -4,12 +4,19 @@ import { isAdmin } from '../middleware/verifyAdminToken.js';
 import { uploadUserAvatar, getUserProfile, createUserProfile, getUserProfileFromUsernameSlug, changeUsername, getUsernames, completeQuiz, deleteQuizScore, getUserSearchResults, addCollaborator, removeCollaborator, getCollaborators } from '../controllers/userController.js';
 import { upload, UploadToSupabase } from '../middleware/multer.js';
 import { contentModeration } from '../middleware/contentModeration.js';
+import { createRateLimiter } from '../utils/rateLimit.js';
 
 const router = Router();
+const avatarUploadRateLimit = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    name: "avatar upload",
+});
 
 router.post(
     '/uploadAvatar',
     verifySupabaseToken,
+    avatarUploadRateLimit,
     contentModeration,
     upload.single('file'),
     UploadToSupabase,

@@ -280,18 +280,36 @@ export const AddThumbnailToCollection = async (req, res) => {
             return res.status(401).json({ error: "No token provided" });
         }
 
-        const { category, author_id } = req.body;
+        const { category } = req.body;
 
-        // select row in collections table where category and author_id match
-        if (!category || !author_id || !req.uploadedImageUrl) {
+        if (!category || !req.uploadedImageUrl) {
             return res.status(400).json({ error: "Missing required fields" });
         }
 
-        supabase
+        const { data: profile, error: profileError } = await supabase
+            .from("profiles")
+            .select("public_id")
+            .eq("id", req.user.id)
+            .maybeSingle();
+
+        if (profileError || !profile) {
+            return res.status(403).json({ error: "User profile not found" });
+        }
+
+        const publicId = profile.public_id;
+        const { data: collection, error: collectionError } = await fetchCollection(token, category, publicId);
+
+        if (collectionError) {
+            return res.status(500).json({ error: "Failed to verify collection" });
+        }
+        if (!collection || !isCollectionAuthorOrCollaborator(collection, publicId)) {
+            return res.status(403).json({ error: "Collection not found or access denied" });
+        }
+
+        getSupabaseClientWithToken(token)
             .from("collections")
             .update({ thumbnail_url: req.uploadedImageUrl })
-            .eq("category", category)
-            .eq("author_public_id", author_id)
+            .eq("id", collection.id)
             .then(({ data, error }) => {
                 if (error) {
                     console.error("Error updating collection thumbnail:", error);
@@ -591,7 +609,8 @@ export const RemoveItemFromCollection = async (req, res) => {
         if (itemToDelete && (itemToDelete.src || itemToDelete.image)) {
             try {
                 const imageUrl = itemToDelete.src || itemToDelete.image;
-                const fileName = imageUrl.split('/').pop().split('?')[0];
+                const parsedUrl = new URL(imageUrl);
+                const fileName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ""));
                 console.log('[RemoveItemFromCollection] deleting image from R2', { imageUrl, fileName });
                 await deleteFromR2(fileName);
             } catch (deleteError) {

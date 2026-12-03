@@ -163,10 +163,11 @@ export const createUserProfile = async (req, res) => {
 }
 
 export const changeUsername = async (req, res) => {
-    const { userId, username } = req.body;
+    const { username } = req.body;
+    const userId = req.user.id;
 
-    if (!userId || !username) {
-        return res.status(400).json({ error: 'User ID and username are required' });
+    if (!username) {
+        return res.status(400).json({ error: 'Username is required' });
     }
 
     try {

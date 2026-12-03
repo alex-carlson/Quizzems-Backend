@@ -2,12 +2,21 @@ import multer from "multer";
 import axios from "axios";
 import sharp from "sharp";
 import https from "https";
+import http from "http";
+import dns from "dns";
+import crypto from "crypto";
 import { limit } from "../utils/rateLimit.js";
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { convertGifOnUpload } from "../utils/gifConverter.js";
 
 const storage = multer.memoryStorage();
-const upload = multer({ storage });
+const upload = multer({
+    storage,
+    limits: {
+        fileSize: 50 * 1024 * 1024,
+        files: 1,
+    },
+});
 
 // Cloudflare R2 config (S3-compatible API)
 const s3Client = new S3Client({
@@ -117,16 +126,88 @@ function sanitizeName(name) {
     return ext ? `${base}.${ext}` : base;
 }
 
+function isPrivateIp(address) {
+    if (address.includes(":")) {
+        const normalized = address.toLowerCase().split("%")[0];
+        return normalized === "::" ||
+            normalized === "::1" ||
+            normalized.startsWith("fc") ||
+            normalized.startsWith("fd") ||
+            normalized.startsWith("fe8") ||
+            normalized.startsWith("fe9") ||
+            normalized.startsWith("fea") ||
+            normalized.startsWith("feb") ||
+            normalized.startsWith("::ffff:");
+    }
+
+    const parts = address.split(".").map(Number);
+    if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) {
+        return true;
+    }
+    const [a, b] = parts;
+    return a === 10 ||
+        a === 127 ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        a === 0 ||
+        (a === 192 && b === 0) ||
+        (a === 198 && (b === 18 || b === 19));
+}
+
+async function validateOutboundUrl(fileUrl) {
+    let parsed;
+    try {
+        parsed = new URL(fileUrl);
+    } catch {
+        throw new Error("Invalid image URL");
+    }
+
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
+        throw new Error("Only public HTTP(S) image URLs are allowed");
+    }
+
+    const addresses = await dns.promises.lookup(parsed.hostname, { all: true, verbatim: true });
+    if (!addresses.length || addresses.some(({ address }) => isPrivateIp(address))) {
+        throw new Error("Private network destinations are not allowed");
+    }
+
+    return parsed;
+}
+
+function createSafeDnsLookup() {
+    return (hostname, options, callback) => {
+        dns.lookup(hostname, options, (error, addresses, family) => {
+            if (error) return callback(error);
+            const result = Array.isArray(addresses) ? addresses : [{ address: addresses, family: options?.family }];
+            if (result.some(({ address }) => isPrivateIp(address))) {
+                return callback(new Error("Private network destinations are not allowed"));
+            }
+            if (Array.isArray(addresses)) {
+                callback(null, addresses);
+            } else {
+                callback(null, addresses, family);
+            }
+        });
+    };
+}
+
 export const uploadUrlToSupabase = async (req, res, next) => {
     await limit(async () => {
         try {
-            const { folder, uuid, bucket: reqBucket, fileName, forceJpeg, useS3 } = req.body;
+            const { forceJpeg } = req.body;
             const token = req.headers.authorization?.split(" ")[1];
-            const bucket = reqBucket || "quizzems";
             const fileUrl = req.body.url;
 
             if (!token) return res.status(401).json({ message: "No token provided" });
             if (!fileUrl) return res.status(400).json({ message: "Please provide a file URL." });
+
+            try {
+                await validateOutboundUrl(fileUrl);
+            } catch (error) {
+                return res.status(400).json({ message: "Invalid image URL", details: error.message });
+            }
 
             // Fetch the image with proper headers to handle CORS and other issues
             const axiosConfig = {
@@ -143,13 +224,15 @@ export const uploadUrlToSupabase = async (req, res, next) => {
                     'Sec-Fetch-Site': 'cross-site',
                 },
                 timeout: 30000, // 30 second timeout
-                maxRedirects: 5,
-                validateStatus: (status) => status < 400, // Accept all status codes under 400
-                // Additional config for AWS EC2 deployment
+                maxRedirects: 0,
+                validateStatus: (status) => status >= 200 && status < 300,
                 httpsAgent: new https.Agent({
-                    rejectUnauthorized: false, // Handle self-signed certificates
+                    rejectUnauthorized: true,
+                    lookup: createSafeDnsLookup(),
                 }),
-                // Disable proxy detection that might interfere on EC2
+                httpAgent: new http.Agent({
+                    lookup: createSafeDnsLookup(),
+                }),
                 proxy: false,
                 decompress: true,
                 maxContentLength: 50 * 1024 * 1024, // 50MB max
@@ -164,7 +247,11 @@ export const uploadUrlToSupabase = async (req, res, next) => {
 
             let fileBuffer = Buffer.from(fileResponse.data, "binary");
             let contentType = fileResponse.headers["content-type"] || "application/octet-stream";
-            let finalFileName = fileName || uuid;
+            if (!contentType.startsWith("image/")) {
+                return res.status(400).json({ message: "URL did not return an image" });
+            }
+            const serverFileName = `${req.user.id}/${crypto.randomUUID()}`;
+            let finalFileName = serverFileName;
 
             // Convert to JPEG if requested
             if (forceJpeg === true || forceJpeg === "true") {
@@ -172,14 +259,15 @@ export const uploadUrlToSupabase = async (req, res, next) => {
                     .jpeg({ quality: 80 })
                     .toBuffer();
                 contentType = "image/jpeg";
-                finalFileName = `${uuid}.jpg`;
+                finalFileName = `${serverFileName}.jpg`;
             } else {
                 let fileExtension = "";
                 const lastDotIndex = fileUrl.lastIndexOf(".");
                 if (lastDotIndex !== -1 && lastDotIndex < fileUrl.length - 1) {
                     fileExtension = fileUrl.substring(lastDotIndex + 1).split(/[?#]/)[0];
                 }
-                finalFileName = fileName || `${uuid}.${fileExtension}`;
+                fileExtension = fileExtension.replace(/[^a-zA-Z0-9]/g, "").slice(0, 10).toLowerCase();
+                finalFileName = fileExtension ? `${serverFileName}.${fileExtension}` : serverFileName;
             }
 
             // Upload to Cloudflare R2
@@ -261,10 +349,9 @@ export const uploadUrlToSupabase = async (req, res, next) => {
 
 export const UploadToSupabase = async (req, res, next) => {
     try {
-        const { folder, uuid, forceJpeg } = req.body;
+        const { forceJpeg } = req.body;
         const file = req.file ?? req.body.file;
         const token = req.headers.authorization?.split(" ")[1];
-        const bucket = "uploads";
 
         if (!token) return res.status(401).json({ message: "No token provided" });
         if (!file) return res.status(400).json({ message: "Please upload an image." });
@@ -285,8 +372,7 @@ export const UploadToSupabase = async (req, res, next) => {
             file.originalname = `${file.originalname.split(".")[0]}.${fileExtension}`;
         }
 
-        const safeFolder = sanitizeName(folder || "uploads");
-        const finalFileName = `${uuid}.${fileExtension}`;
+        const finalFileName = `${req.user.id}/${crypto.randomUUID()}.${fileExtension}`;
 
 
         // Upload to Cloudflare R2

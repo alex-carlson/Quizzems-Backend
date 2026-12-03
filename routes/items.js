@@ -14,6 +14,18 @@ import {
 } from '../controllers/itemsController.js';
 import { upload, UploadToSupabase, uploadUrlToSupabase } from '../middleware/multer.js';
 import verifySupabaseToken from '../middleware/supabaseAuth.js';
+import { createRateLimiter } from '../utils/rateLimit.js';
+
+const uploadRateLimit = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    name: "upload",
+});
+const uploadUrlRateLimit = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    name: "URL upload",
+});
 
 const router = Router();
 
@@ -38,15 +50,16 @@ router.get('/cardCount', GetCardCount)
 router.post(
     '/upload',
     verifySupabaseToken,
+    uploadRateLimit,
     upload.single('file'),
     UploadToSupabase,
     AddItemToCollection
 );
 
-router.post('/upload-url', verifySupabaseToken, uploadUrlToSupabase, AddItemToCollection);
-router.post('/add-audio', verifySupabaseToken, upload.single('file'), AddAudioToCollection);
-router.post('/add-question', verifySupabaseToken, upload.single('file'), AddQuestionToCollection);
-router.post('/add-thumbnail', verifySupabaseToken, upload.single('file'), UploadToSupabase, AddThumbnailToCollection);
+router.post('/upload-url', verifySupabaseToken, uploadUrlRateLimit, uploadUrlToSupabase, AddItemToCollection);
+router.post('/add-audio', verifySupabaseToken, uploadRateLimit, upload.single('file'), AddAudioToCollection);
+router.post('/add-question', verifySupabaseToken, uploadRateLimit, upload.single('file'), AddQuestionToCollection);
+router.post('/add-thumbnail', verifySupabaseToken, uploadRateLimit, upload.single('file'), UploadToSupabase, AddThumbnailToCollection);
 
 router.post('/remove', verifySupabaseToken, RemoveItemFromCollection);
 router.post('/edit', verifySupabaseToken, EditItemInCollection);
